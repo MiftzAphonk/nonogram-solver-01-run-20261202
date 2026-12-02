@@ -1,10 +1,10 @@
 // Nonogram solver: exact line solving by forward/backward feasibility DP,
-// iterated to a fixed point, plus deterministic depth-first search that
-// branches on whole-line placements (falling back to single-cell branches
-// when a line has too many placements to enumerate).
+// iterated to a fixed point, probing (each unknown cell tried both ways,
+// a contradicting value ruled out, cells both trials agree on fixed),
+// and deterministic depth-first search over single-cell branches.
 //
 // Determinism: every choice is made in a fixed order and all work is
-// budgeted by node count and puzzle size, never by the wall clock, so two
+// budgeted by node count and line solves, never by the wall clock, so two
 // executions write byte-identical output.
 //
 // Usage: node main.ts — reads /input/<id>/puzzle.txt (or
@@ -17,12 +17,18 @@ const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
 
-// How many placements of one line we are willing to enumerate and branch on.
-const ENUM_CAP = 512;
 // Node budgets per puzzle, scaled by size (nodes, not seconds).
 const NODE_BUDGET_SMALL = 40000; // up to 30x30
 const NODE_BUDGET_MED = 120000; // up to 50x50
 const NODE_BUDGET_LARGE = 400000; // 60x70 and up
+// Work budgets per puzzle, counted in line solves (never the wall clock).
+// Sized so the whole set finishes well inside the 60 s wall even when a
+// puzzle is unsolvable within budget: the big loose puzzles need far more
+// work than any feasible budget (the kit's own reference search fails them
+// past 2,000,000 line solves), so a large budget there only burns wall.
+const WORK_BUDGET_SMALL = 100000;
+const WORK_BUDGET_MED = 300000;
+const WORK_BUDGET_LARGE = 60000;
 
 // ---------------------------------------------------------------------------
 // Parsing
@@ -109,7 +115,6 @@ class LineSolver {
     this.W = W;
     this.fwd = new Uint8Array((maxBlocks + 1) * W);
     this.bwd = new Uint8Array((maxBlocks + 1) * W);
-    this.cnt = new Int32Array((maxBlocks + 1) * W);
     this.preE = new Int32Array(W);
     this.preF = new Int32Array(W);
     this.canEmpty = new Uint8Array(maxLen);
@@ -123,6 +128,11 @@ class LineSolver {
     const k = clue.length;
     const W = this.W;
     const { fwd, bwd, preE, preF, canEmpty, diff } = this;
+    // Scratch tables persist across calls, and the recurrences below never
+    // write the boundary entries fwd[j][0] (j >= 1) and bwd[j][n] (j < k):
+    // clear both tables first so no stale 1 survives from another line.
+    fwd.fill(0);
+    bwd.fill(0);
     for (let i = 0; i < n; i++) {
       preE[i + 1] = preE[i] + (cells[i] === EMPTY ? 1 : 0);
       preF[i + 1] = preF[i] + (cells[i] === FILLED ? 1 : 0);
@@ -220,44 +230,10 @@ class LineSolver {
     }
     return changed;
   }
-
-  // Number of block arrangements consistent with the known cells, capped
-  // at `cap`. Same feasibility recurrence, counting instead of boolean-or.
-  count(cells, clue, cap) {
-    const n = cells.length;
-    const k = clue.length;
-    const W = this.W;
-    const { cnt, preE, preF } = this;
-    for (let i = 0; i < n; i++) {
-      preE[i + 1] = preE[i] + (cells[i] === EMPTY ? 1 : 0);
-      preF[i + 1] = preF[i] + (cells[i] === FILLED ? 1 : 0);
-    }
-    const noEmpty = (a, b) => preE[b] - preE[a] === 0;
-    const noFilled = (a, b) => preF[b] - preF[a] === 0;
-    for (let i = 0; i <= n; i++) cnt[i] = noFilled(0, i) ? 1 : 0;
-    for (let j = 1; j <= k; j++) {
-      const len = clue[j - 1];
-      const row = j * W;
-      const prev = (j - 1) * W;
-      for (let i = 1; i <= n; i++) {
-        let v = cells[i - 1] !== FILLED ? cnt[row + i - 1] : 0;
-        const s = i - len;
-        if (s >= 0 && noEmpty(s, i)) {
-          let left = 0;
-          if (j === 1) left = cnt[s];
-          else if (s >= 1 && cells[s - 1] !== FILLED) left = cnt[prev + s - 1];
-          v += left;
-          if (v > cap) v = cap;
-        }
-        cnt[row + i] = v;
-      }
-    }
-    return cnt[k * W + n];
-  }
 }
 
 // ---------------------------------------------------------------------------
-// Puzzle solver: propagation to a fixed point, then placement-branch search
+// Puzzle solver: propagation to a fixed point, probing, then search
 // ---------------------------------------------------------------------------
 
 class Puzzle {
@@ -272,42 +248,44 @@ class Puzzle {
     this.ls = new LineSolver(maxLen, maxBlocks);
     this.nodes = 0;
     this.budget = 0;
+    this.work = 0;
+    this.workBudget = 0;
     this.exhausted = false;
-  }
-
-  // Copy the cells of one line (row y if isRow, else column x) into ls.line.
-  readLine(isRow, idx) {
-    const { W, ls } = this;
-    const line = ls.line;
-    if (isRow) {
-      for (let x = 0; x < W; x++) line[x] = this.grid[idx * W + x];
-      return W;
-    }
-    for (let y = 0; y < this.H; y++) line[y] = this.grid[y * W + idx];
-    return this.H;
   }
 
   clueOf(isRow, idx) {
     return isRow ? this.puzzle.rows[idx] : this.puzzle.cols[idx];
   }
 
-  // Propagate every line to a fixed point. Returns false on contradiction.
-  propagate(grid) {
+  // Propagate lines to a fixed point. `dirtyRows` / `dirtyCols` are the
+  // lines initially needing a solve; whenever a cell changes, its
+  // perpendicular line is queued. Returns false on contradiction.
+  propagate(grid, dirtyRows, dirtyCols) {
     const { W, H, ls } = this;
     const queue = [];
     const inRow = new Uint8Array(H);
     const inCol = new Uint8Array(W);
-    for (let y = 0; y < H; y++) {
-      queue.push(y);
-      inRow[y] = 1;
+    for (const y of dirtyRows) {
+      if (!inRow[y]) {
+        queue.push(y);
+        inRow[y] = 1;
+      }
     }
-    for (let x = 0; x < W; x++) {
-      queue.push(H + x);
-      inCol[x] = 1;
+    for (const x of dirtyCols) {
+      if (!inCol[x]) {
+        queue.push(H + x);
+        inCol[x] = 1;
+      }
     }
     let head = 0;
     const line = new Int8Array(Math.max(W, H));
     while (head < queue.length) {
+      if (this.work > this.workBudget) {
+        // Work budget spent: stop propagating (partial propagation only
+        // ever sets forced cells, so the grid stays sound) and unwind.
+        this.exhausted = true;
+        return true;
+      }
       const id = queue[head++];
       const isRow = id < H;
       const idx = isRow ? id : id - H;
@@ -317,6 +295,7 @@ class Puzzle {
       } else {
         for (let y = 0; y < H; y++) line[y] = grid[y * W + idx];
       }
+      this.work++;
       const changed = ls.solve(line.subarray(0, n), this.clueOf(isRow, idx));
       if (changed < 0) return false;
       if (changed > 0) {
@@ -349,158 +328,136 @@ class Puzzle {
     return true;
   }
 
-  unknownCount() {
-    let n = 0;
-    for (let i = 0; i < this.grid.length; i++) if (this.grid[i] === UNKNOWN) n++;
-    return n;
+  // Propagate from the dirty lines; classify the result. 'solved' when no
+  // cell is unknown (a grid that survives propagation is verified by
+  // construction: every line was re-solved after its last change), 'stuck'
+  // when cells remain unknown, 'contradiction' when no arrangement fits.
+  settle(grid, dirtyRows, dirtyCols) {
+    if (!this.propagate(grid, dirtyRows, dirtyCols)) return 'contradiction';
+    if (this.exhausted) return 'stuck';
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return 'stuck';
+    return gridMatches(grid, this.puzzle) ? 'solved' : 'contradiction';
   }
 
-  // Pick the branching line: the row or column with the fewest unknown
-  // cells (rows first on ties, then lowest index). Returns
-  // {isRow, idx, unknowns}.
-  pickBranchLine(grid) {
+  // One trial: set one cell, propagate from its row and column, classify.
+  trial(grid, cell, value) {
+    const g = grid.slice();
+    g[cell] = value;
+    const y = (cell / this.W) | 0;
+    const x = cell % this.W;
+    return { status: this.settle(g, [y], [x]), grid: g };
+  }
+
+  // Probing: propagate, then try every unknown cell both ways. A value
+  // that contradicts is ruled out (the other value, with its propagated
+  // consequences, is adopted); cells both trials agree on are set. Repeats
+  // whole passes until a pass moves nothing. Mutates `grid` in place.
+  probe(grid, dirtyRows, dirtyCols) {
+    let st = this.settle(grid, dirtyRows, dirtyCols);
+    if (st !== 'stuck') return st;
+    for (let moved = true; moved;) {
+      moved = false;
+      for (let cell = 0; cell < grid.length; cell++) {
+        if (this.exhausted) return 'stuck';
+        if (grid[cell] !== UNKNOWN) continue;
+        const a = this.trial(grid, cell, FILLED);
+        if (a.status === 'solved') {
+          grid.set(a.grid);
+          return 'solved';
+        }
+        const b = this.trial(grid, cell, EMPTY);
+        if (b.status === 'solved') {
+          grid.set(b.grid);
+          return 'solved';
+        }
+        if (a.status === 'contradiction' && b.status === 'contradiction') return 'contradiction';
+        let changed = false;
+        if (a.status === 'contradiction') {
+          grid.set(b.grid);
+          changed = true;
+        } else if (b.status === 'contradiction') {
+          grid.set(a.grid);
+          changed = true;
+        } else {
+          // Intersection of the two trials: cells both agree on are forced.
+          const dirtyRows = [];
+          const dirtyCols = [];
+          for (let i = 0; i < grid.length; i++) {
+            if (grid[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
+              grid[i] = a.grid[i];
+              dirtyRows.push((i / this.W) | 0);
+              dirtyCols.push(i % this.W);
+              changed = true;
+            }
+          }
+          if (changed) {
+            st = this.settle(grid, dirtyRows, dirtyCols);
+            if (st !== 'stuck') return st;
+          }
+        }
+        if (changed) moved = true;
+      }
+    }
+    return 'stuck';
+  }
+
+  // The branching cell: the first unknown cell of the row or column with
+  // the fewest unknown cells (rows first on ties, then lowest index).
+  branchCell(grid) {
     const { W, H } = this;
-    let best = null;
+    let best = -1;
+    let bestCount = Infinity;
     for (let y = 0; y < H; y++) {
-      let u = 0;
-      for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) u++;
-      if (u > 0 && (best === null || u < best.unknowns)) {
-        best = { isRow: true, idx: y, unknowns: u };
-        if (u === 1) return best;
+      let n = 0;
+      let first = -1;
+      for (let x = 0; x < W; x++) {
+        if (grid[y * W + x] === UNKNOWN) {
+          n++;
+          if (first < 0) first = y * W + x;
+        }
+      }
+      if (n > 0 && n < bestCount) {
+        bestCount = n;
+        best = first;
       }
     }
     for (let x = 0; x < W; x++) {
-      let u = 0;
-      for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) u++;
-      if (u > 0 && (best === null || u < best.unknowns)) {
-        best = { isRow: false, idx: x, unknowns: u };
-        if (u === 1) return best;
+      let n = 0;
+      let first = -1;
+      for (let y = 0; y < H; y++) {
+        if (grid[y * W + x] === UNKNOWN) {
+          n++;
+          if (first < 0) first = y * W + x;
+        }
+      }
+      if (n > 0 && n < bestCount) {
+        bestCount = n;
+        best = first;
       }
     }
     return best;
   }
 
-  // Enumerate every placement of `clue` consistent with `cells`, in
-  // left-to-right order. Each placement is an Int8Array of FILLED/EMPTY.
-  // Stops once `limit` placements are found.
-  enumPlacements(cells, clue, limit) {
-    const n = cells.length;
-    const k = clue.length;
-    const out = [];
-    const starts = new Int32Array(k);
-    const fits = (p) => {
-      for (let c = 0; c < n; c++) {
-        if (cells[c] === EMPTY && p[c] === FILLED) return false;
-        if (cells[c] === FILLED && p[c] !== FILLED) return false;
-      }
-      return true;
-    };
-    const rec = (j, minS) => {
-      if (out.length >= limit) return;
-      if (j === k) {
-        const p = new Int8Array(n);
-        for (let b = 0; b < k; b++) {
-          for (let t = 0; t < clue[b]; t++) p[starts[b] + t] = FILLED;
-        }
-        for (let c = 0; c < n; c++) if (p[c] === 0) p[c] = EMPTY;
-        if (fits(p)) out.push(p);
-        return;
-      }
-      const len = clue[j];
-      let rem = 0;
-      for (let b = j; b < k; b++) rem += clue[b];
-      const maxS = n - rem - (k - 1 - j);
-      for (let s = minS; s <= maxS; s++) {
-        if (out.length >= limit) return;
-        let blocked = false;
-        for (let t = 0; t < len; t++) if (cells[s + t] === EMPTY) {
-          blocked = true;
-          break;
-        }
-        if (blocked) continue;
-        if (j > 0 && s === starts[j - 1] + clue[j - 1]) continue; // no separator
-        starts[j] = s;
-        rec(j + 1, s + len + 1);
-      }
-    };
-    rec(0, 0);
-    return out;
-  }
-
-  applyPlacement(grid, isRow, idx, placement) {
-    const { W } = this;
-    if (isRow) {
-      for (let x = 0; x < W; x++) {
-        if (grid[idx * W + x] === UNKNOWN) grid[idx * W + x] = placement[x];
-      }
-    } else {
-      for (let y = 0; y < this.H; y++) {
-        if (grid[y * W + idx] === UNKNOWN) grid[y * W + idx] = placement[y];
-      }
-    }
-  }
-
-  // Depth-first search. Returns a solved grid, or null.
-  search(grid) {
+  // Depth-first search with probing at every node. `dirtyRows` /
+  // `dirtyCols` are the lines the parent's assignment touched. Returns a
+  // solved grid, or null.
+  search(grid, dirtyRows, dirtyCols) {
     this.nodes++;
     if (this.nodes > this.budget) {
       this.exhausted = true;
       return null;
     }
-    if (!this.propagate(grid)) return null;
-    let firstUnknown = -1;
-    for (let i = 0; i < grid.length; i++) {
-      if (grid[i] === UNKNOWN) {
-        firstUnknown = i;
-        break;
-      }
-    }
-    if (firstUnknown < 0) {
-      return gridMatches(grid, this.puzzle) ? grid : null;
-    }
-    const branch = this.pickBranchLine(grid);
-    const n = branch.isRow ? this.W : this.H;
-    const line = new Int8Array(n);
-    if (branch.isRow) {
-      for (let x = 0; x < this.W; x++) line[x] = grid[branch.idx * this.W + x];
-    } else {
-      for (let y = 0; y < this.H; y++) line[y] = grid[y * this.W + branch.idx];
-    }
-    const clue = this.clueOf(branch.isRow, branch.idx);
-    const count = this.ls.count(line, clue, ENUM_CAP + 1);
-    if (count >= 1 && count <= ENUM_CAP) {
-      const placements = this.enumPlacements(line, clue, ENUM_CAP);
-      for (const p of placements) {
-        const g2 = grid.slice();
-        this.applyPlacement(g2, branch.isRow, branch.idx, p);
-        const r = this.search(g2);
-        if (r !== null) return r;
-        if (this.exhausted) return null;
-      }
-      return null;
-    }
-    // Too many placements to enumerate: branch on the first unknown cell
-    // of the chosen line, FILLED first.
-    let cell = -1;
-    if (branch.isRow) {
-      for (let x = 0; x < this.W; x++) {
-        if (grid[branch.idx * this.W + x] === UNKNOWN) {
-          cell = branch.idx * this.W + x;
-          break;
-        }
-      }
-    } else {
-      for (let y = 0; y < this.H; y++) {
-        if (grid[y * this.W + branch.idx] === UNKNOWN) {
-          cell = y * this.W + branch.idx;
-          break;
-        }
-      }
-    }
+    const st = this.probe(grid, dirtyRows, dirtyCols);
+    if (this.exhausted) return null;
+    if (st === 'contradiction') return null;
+    if (st === 'solved') return grid;
+    const cell = this.branchCell(grid);
+    const y = (cell / this.W) | 0;
+    const x = cell % this.W;
     for (const v of [FILLED, EMPTY]) {
       const g2 = grid.slice();
       g2[cell] = v;
-      const r = this.search(g2);
+      const r = this.search(g2, [y], [x]);
       if (r !== null) return r;
       if (this.exhausted) return null;
     }
@@ -510,16 +467,25 @@ class Puzzle {
   solve() {
     const cells = this.W * this.H;
     this.budget = cells <= 900 ? NODE_BUDGET_SMALL : cells <= 2500 ? NODE_BUDGET_MED : NODE_BUDGET_LARGE;
+    this.workBudget = cells <= 900 ? WORK_BUDGET_SMALL : cells <= 2500 ? WORK_BUDGET_MED : WORK_BUDGET_LARGE;
     this.nodes = 0;
+    this.work = 0;
     this.exhausted = false;
     const start = this.grid.slice();
-    const solved = this.search(start);
+    const allRows = [];
+    const allCols = [];
+    for (let y = 0; y < this.H; y++) allRows.push(y);
+    for (let x = 0; x < this.W; x++) allCols.push(x);
+    const solved = this.search(start, allRows, allCols);
     if (solved !== null) return solved;
     // Budget out or unsatisfiable under the search: return the best-effort
     // grid (propagation from scratch, unknowns left empty) so the answer
     // is always well-formed.
     const g = this.grid.slice();
-    this.propagate(g);
+    this.work = 0;
+    this.workBudget = Infinity;
+    this.exhausted = false;
+    this.propagate(g, allRows, allCols);
     return g;
   }
 }
